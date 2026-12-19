@@ -108,7 +108,7 @@ dev = [
     "setuptools >= 40.5.0",
     "xkbcommon < 1.1",
     "dbus-fast",
-    "xcffib >= 1.4.0",
+    "xcffib >= 1.14.0",
     "cairocffi >= 1.6.0",
     "wheel"
 ]
