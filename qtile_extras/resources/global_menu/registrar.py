@@ -20,7 +20,9 @@
 from __future__ import annotations
 
 import asyncio
-import pickle
+import json
+import os
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,9 +42,16 @@ GLOBAL_MENU_PATH = "/com/canonical/AppMenu/Registrar"
 MENU_INTERFACE = "com.canonical.dbusmenu"
 NO_MENU = "/NO_DBUSMENU"
 
-REGISTRAR_CACHE = Path("/tmp/qtile-extras/global-menu-cache")
 
 lock = asyncio.Lock()
+
+
+def _cache_path() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR") or Path("~/.cache").expanduser()
+    return Path(base) / "qtile-extras" / "global-menu-cache.json"
+
+
+REGISTRAR_CACHE = _cache_path()
 
 
 class GlobalMenuRegistrar(ServiceInterface):  # noqa: E303
@@ -182,22 +191,81 @@ class GlobalMenuRegistrar(ServiceInterface):  # noqa: E303
             self.previously_registered.remove(wid)
 
     def load_state(self):
+        # Open without following symlinks so a symlinked cache path cannot redirect the read.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with open(REGISTRAR_CACHE, "rb") as f:
-                self.windows.update(pickle.load(f))
+            fd = os.open(REGISTRAR_CACHE, flags)
         except FileNotFoundError:
             return
+        except OSError as exc:
+            logger.warning("Unable to open global menu cache %s: %s", REGISTRAR_CACHE, exc)
+            return
 
-        REGISTRAR_CACHE.unlink()
+        # Validate the already-opened descriptor (fstat) to avoid a TOCTOU race between
+        # checking ownership/type and reading the file contents.
+        try:
+            st = os.fstat(fd)
+            if (
+                st.st_uid != os.getuid()  # Check file owned by user
+                or st.st_mode
+                & (stat.S_IWGRP | stat.S_IWOTH)  # Check if file writable by group or others
+                or not stat.S_ISREG(st.st_mode)  # Check if file is regular file
+            ):
+                logger.warning("Ignoring untrusted global menu cache %s", REGISTRAR_CACHE)
+                os.close(fd)
+                return
+
+            with os.fdopen(fd, encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to load global menu cache %s: %s", REGISTRAR_CACHE, exc)
+            return
+
+        # Validate the deserialized shape before mutating self.windows so malformed or
+        # hand-edited JSON cannot crash registrar startup.
+        if not isinstance(payload, dict):
+            logger.warning(
+                "Ignoring malformed global menu cache %s: expected object", REGISTRAR_CACHE
+            )
+            return
+
+        restored = {}
+        for key, value in payload.items():
+            if not isinstance(value, list | tuple):
+                logger.warning("Skipping malformed entry %r in global menu cache", key)
+                continue
+            try:
+                restored[int(key)] = tuple(value)
+            except (ValueError, TypeError):
+                logger.warning("Skipping invalid window id %r in global menu cache", key)
+
+        self.windows.update(restored)
+
+        # Remove the cache after consumption so stale registrations are not reused later.
+        try:
+            REGISTRAR_CACHE.unlink()
+        except OSError as exc:
+            logger.warning("Failed to remove global menu cache %s: %s", REGISTRAR_CACHE, exc)
 
     def dump_state(self):
+        # Create the parent directory with owner-only permissions if it does not exist yet.
         try:
-            REGISTRAR_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        except PermissionError:
-            logger.warning("Unable to cache current state. Menus may not work after restart.")
+            REGISTRAR_CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Failed to create global menu cache directory %s: %s", REGISTRAR_CACHE.parent, exc
+            )
+            return
 
-        with open(REGISTRAR_CACHE, "wb") as f:
-            pickle.dump(self.windows, f)
+        # Create/truncate with O_NOFOLLOW and 0600 mode so only this user can read/write
+        # and symlinks cannot be overwritten.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(REGISTRAR_CACHE, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({str(k): list(v) for k, v in self.windows.items()}, f)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("Failed to save global menu cache %s: %s", REGISTRAR_CACHE, exc)
 
     def finalize(self):
         # Don't finalize if it's already finalized or there are still subscribed callbacks

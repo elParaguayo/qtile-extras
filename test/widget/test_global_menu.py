@@ -16,6 +16,13 @@
 # AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+import json
+import os
+import pickle
+import stat
+import sys
+from types import SimpleNamespace
+
 import libqtile.bar
 import libqtile.config
 import libqtile.confreader
@@ -23,8 +30,11 @@ import libqtile.layout
 import pytest
 
 import qtile_extras.resources.dbusmenu
+import qtile_extras.resources.global_menu.registrar  # noqa: F401
 import qtile_extras.widget
 from test.helpers import DBusConfig, Retry  # noqa: I001
+
+registrar_mod = sys.modules["qtile_extras.resources.global_menu.registrar"]
 
 
 @Retry(ignore_exceptions=(AssertionError,))
@@ -94,3 +104,93 @@ def test_global_menu(manager, backend_name):
     manager.c.widget["globalmenu"].eval("self.menu.controls[-1].button_press(0, 0, 1)")
     killed = manager.c.eval("self.popup.killed")
     assert killed == "True"
+
+
+def _make_registrar(tmp_path, monkeypatch, windows=None):
+    cache_path = tmp_path / "global-menu-cache.json"
+    monkeypatch.setattr(registrar_mod, "REGISTRAR_CACHE", cache_path)
+
+    reg = registrar_mod.GlobalMenuRegistrar.__new__(registrar_mod.GlobalMenuRegistrar)
+    reg.windows = dict(windows) if windows is not None else {}
+    return reg, cache_path
+
+
+def test_cache_not_in_shared_tmp(monkeypatch, tmp_path):
+    """Ensure cache path honours XDG_RUNTIME_DIR and avoids /tmp by default."""
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    cache_path = registrar_mod._cache_path()
+    assert cache_path == runtime_dir / "qtile-extras" / "global-menu-cache.json"
+    assert cache_path.is_relative_to(runtime_dir)
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    default_path = registrar_mod._cache_path()
+    assert not str(default_path).startswith("/tmp")
+
+
+def test_load_state_ignores_foreign_owner(monkeypatch, tmp_path, caplog):
+    """Reject cache files not owned by the current UID and leave windows unchanged."""
+    reg, cache_path = _make_registrar(
+        tmp_path,
+        monkeypatch,
+        windows={99: ("existing", "/existing")},
+    )
+    cache_path.write_text(json.dumps({"1": ["svc", "/menu"]}), encoding="utf-8")
+
+    real_fstat = os.fstat
+    real_close = os.close
+    closed_fds = []
+    foreign_uid = os.getuid() + 1000
+
+    def fake_fstat(fd):
+        st = real_fstat(fd)
+        return SimpleNamespace(st_uid=foreign_uid, st_mode=st.st_mode)
+
+    def tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    monkeypatch.setattr(os, "close", tracking_close)
+
+    with caplog.at_level("WARNING"):
+        reg.load_state()
+
+    assert reg.windows == {99: ("existing", "/existing")}
+    assert len(closed_fds) == 1
+    assert any("global menu cache" in rec.message.lower() for rec in caplog.records)
+
+
+def test_load_state_does_not_unpickle(monkeypatch, tmp_path):
+    """Pickle payloads calling os.system must not execute or create marker files."""
+    reg, cache_path = _make_registrar(tmp_path, monkeypatch)
+    marker = tmp_path / "pwned_marker"
+
+    class Exploit:
+        def __reduce__(self):
+            return (os.system, (f"touch {marker}",))
+
+    cache_path.write_bytes(pickle.dumps(Exploit()))
+
+    reg.load_state()
+
+    assert not marker.exists()
+    assert reg.windows == {}
+
+
+def test_dump_load_roundtrip_json(monkeypatch, tmp_path):
+    """Round-trip window state as JSON with 0600 permissions."""
+    expected = {1: ("svc", "/menu")}
+    writer, cache_path = _make_registrar(tmp_path, monkeypatch, windows=expected)
+
+    writer.dump_state()
+
+    assert cache_path.exists()
+    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+
+    reader, _ = _make_registrar(tmp_path, monkeypatch, windows={})
+    reader.load_state()
+
+    assert reader.windows == expected
