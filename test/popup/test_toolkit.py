@@ -627,7 +627,8 @@ def test_bind_callbacks_and_overlap(manager):
                     name="progress1"
                 )
             ],
-            margin=0
+            margin=0,
+            close_on_click=False
         )
 
         self.popup.show()
