@@ -21,6 +21,8 @@
 # SOFTWARE.
 import argparse
 import mmap
+import os
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from time import sleep
@@ -28,21 +30,71 @@ from time import sleep
 import cairocffi
 from libqtile.utils import rgb
 
-SHM = "/tmp/shm.mmap"
-LOCK = "/tmp/lock.mmap"
+
+def _visualiser_dir() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        candidate = Path(runtime_dir) / "qtile-extras" / "visualiser"
+        try:
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = candidate.stat()
+            if st.st_uid == os.getuid() and not (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                return candidate
+        except OSError:
+            pass
+
+    fallback = Path("~/.cache").expanduser() / "qtile-extras" / "visualiser"
+    fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return fallback
+
+
+def _mmap_paths() -> tuple[Path, Path]:
+    base_dir = _visualiser_dir()
+    return base_dir / "shm.mmap", base_dir / "lock.mmap"
+
+
+def _pipe_path() -> Path:
+    return _visualiser_dir() / "cava.pipe"
+
+
+def _open_private_mmap(path: Path, *, size: int | None = None):
+    shm_path, lock_path = _mmap_paths()
+    target = Path(path)
+    parent = target.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if (
+            st.st_uid != os.getuid()
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not stat.S_ISREG(st.st_mode)
+        ):
+            raise PermissionError(f"Refusing untrusted mmap file: {target}")
+        if size is not None:
+            os.ftruncate(fd, size)
+        return os.fdopen(fd, "r+b")
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def draw_cava(width, height, num_bars, pad, bar_width, spacing, pipe, background, invert):
     mem_size = width * height * 4
     init = bytearray(b"\00") * mem_size
+    shm_path, lock_path = _mmap_paths()
 
-    # Both files are opened in write mode so original contents is deleted
-    with open(SHM, "wb+") as shm_file, open(LOCK, "wb+") as lock_file:
-        # Image file is filled with zeroes
+    with (
+        _open_private_mmap(shm_path, size=mem_size) as shm_file,
+        _open_private_mmap(lock_path, size=1) as lock_file,
+    ):
+        shm_file.seek(0)
         shm_file.write(init)
         shm_file.flush()
 
-        # Lock file is set to zero (unlocked)
+        lock_file.seek(0)
         lock_file.write(b"\00")
         lock_file.flush()
 

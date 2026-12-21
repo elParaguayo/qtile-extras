@@ -21,10 +21,11 @@ import mmap
 import os
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Lock
 from time import sleep
@@ -32,10 +33,12 @@ from time import sleep
 import cairocffi
 from libqtile.command.base import expose_command
 from libqtile.confreader import ConfigError
+from libqtile.log_utils import logger
 from libqtile.widget import base
 
-SHM = "/tmp/shm.mmap"
-LOCK = "/tmp/lock.mmap"
+from qtile_extras.resources.visualiser.cava_draw import _mmap_paths, _pipe_path
+
+SHM, LOCK = _mmap_paths()
 
 DEFAULT_LENGTH = 100
 CAVA_DRAW = Path(__file__).parent.parent / "resources" / "visualiser" / "cava_draw.py"
@@ -53,6 +56,23 @@ bit_format = 8bit
 """
 
 fps_lock = Lock()
+
+
+def _ensure_private_fifo(path: str) -> None:
+    pipe_path = Path(path)
+    pipe_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        st = os.lstat(pipe_path)
+    except FileNotFoundError:
+        os.mkfifo(pipe_path, 0o600)
+        return
+
+    if (
+        not stat.S_ISFIFO(st.st_mode)
+        or st.st_uid != os.getuid()
+        or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise PermissionError(f"Refusing untrusted FIFO: {pipe_path}")
 
 
 class Visualiser(base._Widget):
@@ -85,7 +105,7 @@ class Visualiser(base._Widget):
         ("width", DEFAULT_LENGTH, "Widget width"),
         ("cava_path", shutil.which("cava"), "Path to cava. Set if file is not in your PATH."),
         ("spacing", 2, "Space between bars"),
-        ("cava_pipe", "/tmp/cava.pipe", "Pipe for cava's output"),
+        ("cava_pipe", _pipe_path().expanduser().as_posix(), "Pipe for cava's output"),
         ("bar_height", 20, "Height of visualiser bars"),
         ("bar_colour", "#ffffff", "Colour of visualiser bars"),
         ("autostart", True, "Start visualiser automatically"),
@@ -145,6 +165,15 @@ class Visualiser(base._Widget):
         self.length = new
 
     def _start(self):
+        try:
+            _ensure_private_fifo(self.cava_pipe)
+        except PermissionError as exc:
+            logger.warning("Refusing untrusted visualiser FIFO %s: %s", self.cava_pipe, exc)
+            return
+        except OSError as exc:
+            logger.warning("Failed to prepare visualiser FIFO %s: %s", self.cava_pipe, exc)
+            return
+
         self._starting = True
         self.cava_proc = self.qtile.spawn([self.cava_path, "-p", self.config_file.name])
         cmd = [
@@ -178,10 +207,12 @@ class Visualiser(base._Widget):
 
         # Try to terminate subprocesses
         if hasattr(self, "cava_proc"):
-            os.kill(self.cava_proc, signal.SIGTERM)
+            with suppress(ProcessLookupError):
+                os.kill(self.cava_proc, signal.SIGTERM)
 
         if hasattr(self, "draw_proc"):
-            os.kill(self.draw_proc, signal.SIGTERM)
+            with suppress(ProcessLookupError):
+                os.kill(self.draw_proc, signal.SIGTERM)
 
         self._procs_started = False
 
@@ -196,29 +227,76 @@ class Visualiser(base._Widget):
 
         self._set_length()
 
+    def _open_validated_file(self, path: Path, *, writable: bool):
+        flags = (os.O_RDWR if writable else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if (
+                st.st_uid != os.getuid()
+                or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or not stat.S_ISREG(st.st_mode)
+            ):
+                raise PermissionError(f"Refusing untrusted mmap file: {path}")
+            mode = "r+b" if writable else "rb"
+            return os.fdopen(fd, mode)
+        except Exception:
+            os.close(fd)
+            raise
+
     def _open_shm(self):
-        self._lockfile = open(LOCK, "rb+")
-        self._shmfile = open(SHM, "rb")
+        shm_path, lock_path = _mmap_paths()
+        self._lockfile = self._open_validated_file(lock_path, writable=True)
+        self._shmfile = self._open_validated_file(shm_path, writable=False)
         self._lock = mmap.mmap(self._lockfile.fileno(), length=1, access=mmap.ACCESS_WRITE)
         self._shm_size = self.bar_height * self._config_length * 4
         self._shm = mmap.mmap(
             self._shmfile.fileno(), length=self._shm_size, access=mmap.ACCESS_READ
         )
 
-        # Context manager to prevent race conditions when accessing shared memory
+        class _LockTimeout(Exception):
+            pass
+
         @contextmanager
-        def lock_shm():
+        def lock_shm(timeout: float = 0.05):
+            deadline = time.monotonic() + timeout
             while self._lock[0]:
+                if time.monotonic() >= deadline:
+                    logger.warning("Timed out waiting for visualiser lock; skipping frame")
+                    raise _LockTimeout()
                 sleep(0.001)
 
             self._lock[0] = 1
-            yield
-            self._lock[0] = 0
+            try:
+                yield
+            finally:
+                self._lock[0] = 0
 
         self._take_lock = lock_shm
+        self._lock_timeout_exc = _LockTimeout
         self._procs_started = True
         self._starting = False
         self._set_length()
+
+    def _draw(self):
+        try:
+            with self._take_lock():
+                surface = cairocffi.ImageSurface.create_for_data(
+                    bytearray(self._shm[: self._shm_size]),
+                    cairocffi.FORMAT_ARGB32,
+                    self._config_length,
+                    self.bar_height,
+                )
+        except self._lock_timeout_exc:
+            self._timer = self.timeout_add(self._interval, self.loop)
+            return
+
+        self.drawer.clear(self.background or self.bar.background)
+        self.drawer.ctx.set_source_surface(surface, 0, self.y_offset)
+        self.drawer.ctx.paint()
+        self.draw_at_default_position()
+
+        self._timer = self.timeout_add(self._interval, self.loop)
 
     @contextmanager
     def lock_state(self):
@@ -243,22 +321,6 @@ class Visualiser(base._Widget):
             return
 
         self._draw()
-
-    def _draw(self):
-        with self._take_lock():
-            surface = cairocffi.ImageSurface.create_for_data(
-                bytearray(self._shm[: self._shm_size]),
-                cairocffi.FORMAT_ARGB32,
-                self._config_length,
-                self.bar_height,
-            )
-
-        self.drawer.clear(self.background or self.bar.background)
-        self.drawer.ctx.set_source_surface(surface, 0, self.y_offset)
-        self.drawer.ctx.paint()
-        self.draw_at_default_position()
-
-        self._timer = self.timeout_add(self._interval, self.loop)
 
     def loop(self):
         # Release the lock and redraw.
