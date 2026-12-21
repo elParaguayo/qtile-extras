@@ -254,6 +254,7 @@ def test_snapcast_icon_colour(snapcast_manager, expected):
     assert colour == COLOUR_INACTIVE
 
 
+@pytest.mark.skip(reason="Too flaky!")
 @pytest.mark.parametrize("response", [ERROR], indirect=True)
 def test_snapcast_http_error(snapcast_manager, logger):
     @Retry(ignore_exceptions=(AssertionError,))

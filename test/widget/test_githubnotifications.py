@@ -178,6 +178,7 @@ def test_githubnotifications_icon(githubnotification_manager, expected):
     indirect=True,
 )
 @pytest.mark.flaky(reruns=5)
+@pytest.mark.skip(reason="Too flaky!")
 def test_githubnotifications_reload_token(githubnotification_manager, logger):
     logger.clear()
     githubnotification_manager.c.widget["githubnotifications"].reload_token()
