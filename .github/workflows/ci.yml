@@ -10,7 +10,7 @@ jobs:
     build-image:
         runs-on: ubuntu-24.04
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@v7
 
             - name: Build Docker image
               run: docker build -t qtile-extras-ci:local .
@@ -19,7 +19,7 @@ jobs:
               run: docker save qtile-extras-ci:local | gzip > qtile-extras-ci.tar.gz
 
             - name: Upload Docker image
-              uses: actions/upload-artifact@v6
+              uses: actions/upload-artifact@v7
               with:
                   name: docker-image
                   path: qtile-extras-ci.tar.gz
@@ -32,7 +32,7 @@ jobs:
             matrix:
                 python-version: ['3.13', '3.14', '3.15']
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
             - name: Build Docker image
               run: |
                 docker build -t qtile-extras-ci .
