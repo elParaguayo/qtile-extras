@@ -1,3 +1,4 @@
+2026-12-22: [RELEASE] v0.38.0 release - compatible with qtile 0.38.0
 2026-12-21: [BUGFIX] Fix potential vulnerability in `Visualiser` widget
 2026-12-19: [BUGFIX] Fix potential vulnerability in `GlobalMenu` widget
 2026-09-20: [RELEASE] v0.37.1 release - compatible with qtile 0.37.1
