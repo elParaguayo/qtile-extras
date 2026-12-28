@@ -1,4 +1,4 @@
-FROM fedora:44
+FROM fedora:45
 
 RUN dnf install -y \
     cairo-devel \
@@ -12,9 +12,9 @@ RUN dnf install -y \
     libnotify \
     pango \
     pulseaudio-libs \
-    python3.12 python3.12-devel \
     python3.13 python3.13-devel \
     python3.14 python3.14-devel \
+    python3.15 python3.15-devel \
     wayland-devel \
     wayland-protocols-devel \
     wlroots \
